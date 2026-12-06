@@ -1,0 +1,54 @@
+Build a production-grade, modular automated Python trading bot for Alpaca using the official `alpaca-py` SDK. The bot must implement a Multi-Timeframe "Trend Pullback (Mean Reversion to Value)" strategy, dynamically select a top-5 stock watchlist using technicals, news sentiment, and earnings calendars, and execute automated bracket orders every 4 hours.
+
+### 1. Project Architecture & Files to Generate
+Create a clean, modular directory structure:
+- `.env.example`: Template containing `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`, `ALPACA_PAPER=true`, `RISK_PER_TRADE_PCT=0.01`, `MAX_OPEN_POSITIONS=5`, `SCAN_INTERVAL_HOURS=4`, and optional `FINNHUB_API_KEY` / `OPENAI_API_KEY` (or Anthropic API key) if needed for news/earnings enrichment.
+- `requirements.txt`: Include `alpaca-py`, `pandas`, `numpy`, `ta` (or `pandas-ta`), `yfinance`, `python-dotenv`, `apscheduler`, and `pydantic`.
+- `config.py`: Load and validate all environment variables and strategy parameters using Pydantic.
+- `screener.py`: Automated 5-stock universe selection engine.
+- `strategy.py`: Multi-timeframe Trend Pullback signal generator + ATR-based Stop Loss & Take Profit calculator.
+- `executor.py`: Alpaca order manager, position sizer, and risk guardrails.
+- `main.py`: Scheduler entry point running every 4 hours with market-hours awareness and structured logging.
+- `README.md`: Setup instructions, how to run in paper mode vs. live mode, and cron/systemd/Docker deployment notes.
+
+### 2. Automated 5-Stock Selection Logic (`screener.py`)
+Build a scanner that starts with a liquid US large/mid-cap universe (e.g., S&P 100 / Nasdaq 100 tickers or top liquid US equities from Alpaca `get_all_assets`) and narrows it down to the **top 5 ranked stocks** every cycle:
+1. **Liquidity & Trend Filter:** Price > $20, 20-day average volume > 1,500,000 shares, and Weekly/Daily structure in a confirmed uptrend (Higher Highs/Higher Lows, Daily Close > 200 SMA, 21 EMA > 50 SMA with positive slopes).
+2. **Earnings & Event Risk Guardrail:** Fetch upcoming earnings dates (via `yfinance` or earnings calendar endpoint). **Exclude any ticker reporting earnings within the next 5 trading days** to avoid binary overnight gap risk.
+3. **Market News & Sentiment Filter:** Use Alpaca's `NewsClient` (`get_news`) to pull the last 48 hours of headlines for candidate stocks. Score headlines for institutional catalysts vs. negative shocks (lawsuits, SEC probes, downgrades, guidance cuts) and disqualify stocks with severe negative news spikes.
+4. **Ranking Score:** Rank surviving candidates by proximity to their dynamic value zone (21 EMA or 50 SMA) combined with relative trend strength, returning the **top 5 tickers** with a clear log explaining why each was selected.
+
+### 3. Trend Pullback Strategy & Signal Rules (`strategy.py`)
+Implement the exact **Trend Pullback (Mean Reversion to Value)** rules across Weekly (1W), Daily (1D), and 4-Hour (4H) bars fetched via `StockHistoricalDataClient`:
+1. **Primary Trend Confirmation (Weekly & Daily):**
+   - Weekly close above rising 10-week EMA and 40-week SMA.
+   - Daily structure shows higher highs and higher lows with rising 21-day EMA and 50-day SMA.
+2. **Pullback Phase (Declining Volume):**
+   - Price pulls back into the dynamic support zone: within `0.5 * ATR(14)` of the **21-day EMA** or **50-day SMA**.
+   - Volume during the pullback bars is contracting (below the 20-day volume moving average), confirming lack of institutional selling pressure.
+   - RSI(14) resets into the `40–55` neutral-bullish zone (not overbought > 70).
+3. **Trigger / Reversal Confirmation (Volume Spike):**
+   - On the Daily or 4H trigger candle, price prints a bullish reversal candle (bullish engulfing, hammer/pin bar with lower wick > 50% of candle range, or strong close in top 25% of bar range above the 21 EMA).
+   - Trigger bar volume spikes to **>= 1.3x the 20-period volume average** (confirming buyers stepping back in).
+
+### 4. Automated Position Sizing, Stop Loss & Take Profit (`executor.py`)
+When a valid buy signal triggers:
+1. **Duplicate & Portfolio Heat Checks:**
+   - Skip if we already hold an open position or have an open pending order for that ticker (`get_all_positions()`, `get_orders()`).
+   - Enforce `MAX_OPEN_POSITIONS` (default 5) and check buying power before submitting.
+2. **Dynamic ATR Stop Loss & Take Profit:**
+   - Compute 14-period Daily `ATR`.
+   - `Stop Loss Price` = `min(recent_swing_low, entry_price - 1.5 * ATR)` (rounded to 2 decimal places).
+   - `Risk Per Share` = `entry_price - stop_loss_price`.
+   - `Take Profit Price` = `entry_price + (2.5 * Risk Per Share)` (enforcing a strict **1:2.5 Risk-to-Reward ratio**).
+3. **Volatility-Adjusted Position Sizing:**
+   - Calculate `qty = floor((account_equity * RISK_PER_TRADE_PCT) / Risk Per Share)`.
+   - Cap single-position notional value at 20% of total account equity.
+4. **Native Alpaca Bracket Order:**
+   - Submit an `OrderClass.BRACKET` order via `TradingClient.submit_order` with `TakeProfitRequest(limit_price=take_profit)` and `StopLossRequest(stop_price=stop_loss)` using `TimeInForce.GTC` (or `DAY` for market entry with attached GTC bracket legs).
+
+### 5. Execution Loop & Operational Safety (`main.py`)
+- Use `APScheduler` to run the full pipeline (`screen top 5 stocks -> evaluate strategy -> execute bracket orders`) **every 4 hours**.
+- Check `trading_client.get_clock()` before running: if the US market is closed (weekends/holidays/overnight), log the next market open time and skip execution cleanly (with a CLI flag `--run-now` to force an immediate dry-run/scan for testing).
+- Implement comprehensive error handling, API rate-limit backoff, and write all trade decisions, indicator snapshots, and order IDs to both console logs and a local `trades.log` / `trade_journal.csv` file.
+- Run a dry-run verification test after writing the code to confirm all imports, syntax, and indicator calculations execute without errors.
